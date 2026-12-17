@@ -41,7 +41,7 @@ def live_chart(z,mas,count,symbol,interval,show_patterns=True,fit_ma=True):
     fig=make_subplots(rows=2 if hasvol else 1,cols=1,shared_xaxes=True,vertical_spacing=.035,row_heights=[.78,.22] if hasvol else [1])
     # Numeric trading-bar index removes overnight/weekend gaps across all markets.
     xs=np.arange(len(x)); labels=x.index.strftime('%Y-%m-%d %H:%M' if interval not in ['1d','1wk','1mo'] else '%Y-%m-%d')
-    fig.add_trace(go.Candlestick(x=xs,open=x.open,high=x.high,low=x.low,close=x.close,text=labels,hoverinfo='x+text',name='OHLC',increasing_line_color='#26c4a1',decreasing_line_color='#f06078'),row=1,col=1)
+    fig.add_trace(go.Candlestick(x=xs,open=x.open,high=x.high,low=x.low,close=x.close,text=[f'{t}<br>O {o:,.2f}<br>H {h:,.2f}<br>L {l:,.2f}<br>C {c:,.2f}' for t,o,h,l,c in zip(labels,x.open,x.high,x.low,x.close)],hoverinfo='text',name='OHLC',increasing_line_color='#26c4a1',decreasing_line_color='#f06078'),row=1,col=1)
     bounds=[x.low.min(),x.high.max()]
     for n in mas:
         m=z.close.rolling(n).mean().reindex(x.index); fig.add_trace(go.Scatter(x=xs,y=m,text=labels,hovertemplate='%{text}<br>MA '+str(n)+': %{y:,.2f}<extra></extra>',name=f'MA {n}',line=dict(color=COLORS.get(n,'#94a3b8'),width=1.3)),row=1,col=1)
@@ -62,7 +62,7 @@ def live_chart(z,mas,count,symbol,interval,show_patterns=True,fit_ma=True):
 
 def render_live():
     st.caption('시장 모니터 · Yahoo Finance 조회형 시세 / 거래소 실시간 보장 없음')
-    a,b,c,d=st.columns([2,2,1,1]); symbol=SYMBOLS[a.selectbox('종목',list(SYMBOLS),key='live_symbol')]; label=b.radio('봉 주기',list(INTERVALS),index=1,horizontal=True,key='live_interval'); interval=INTERVALS[label]; auto=c.toggle('자동 갱신',value=True,key='live_auto'); count=d.selectbox('표시 봉',[60,120,250,500],index=1,key='live_count')
+    a,b,c,d=st.columns([2,2,1,1]); symbol=SYMBOLS[a.selectbox('종목',list(SYMBOLS),key='live_symbol')]; label=b.selectbox('봉 주기',list(INTERVALS),index=1,key='live_interval'); interval=INTERVALS[label]; auto=c.toggle('자동 갱신',value=True,key='live_auto'); count=d.selectbox('표시 봉',[60,120,250,500],index=1,key='live_count')
     mas=st.multiselect('MA Ribbon (봉 단위)',list(COLORS),default=[5,20,60,120,200],key='live_mas')
     p,fit=st.columns(2); marks=p.checkbox('패턴 마커 표시',True,key='live_patterns'); fit_ma=fit.checkbox('MA까지 가격축에 포함',True,key='live_fit')
     @st.fragment(run_every='60s' if auto else None)
