@@ -1,0 +1,98 @@
+"""Historical conditional scenario research; no network dependencies."""
+import numpy as np
+import pandas as pd
+
+MA = [5,10,20,50,60,100,120,150,200]
+
+def clean(frame):
+    d=frame.copy()
+    if isinstance(d.columns,pd.MultiIndex): d.columns=d.columns.get_level_values(0)
+    d.columns=[str(c).strip().lower() for c in d.columns]
+    if 'date' in d: d=d.set_index('date')
+    elif 'datetime' in d: d=d.set_index('datetime')
+    if isinstance(d.index,pd.RangeIndex): raise ValueError('Date 열이 필요합니다.')
+    d.index=pd.to_datetime(d.index,errors='raise')
+    if d.index.tz is not None: d.index=d.index.tz_localize(None)
+    d.index=d.index.normalize(); d=d.sort_index()
+    if d.index.has_duplicates: raise ValueError('중복 날짜가 있습니다.')
+    cols=['open','high','low','close']
+    if not set(cols)<=set(d): raise ValueError('Date, Open, High, Low, Close 열이 필요합니다.')
+    for c in cols: d[c]=pd.to_numeric(d[c],errors='coerce')
+    if 'volume' not in d: d['volume']=np.nan
+    d['volume']=pd.to_numeric(d.volume,errors='coerce')
+    if d[cols].isna().any().any() or not np.isfinite(d[cols]).all().all() or (d[cols]<=0).any().any(): raise ValueError('OHLC 결측 또는 비정상 가격')
+    if ((d.high<d[['open','close','low']].max(axis=1)) | (d.low>d[['open','close','high']].min(axis=1))).any(): raise ValueError('OHLC 고가/저가 관계 오류')
+    d.index.name='Date'
+    return d[cols+['volume']]
+
+def sample():
+    rng=np.random.default_rng(42); idx=pd.bdate_range('2010-01-04',periods=4000)
+    t=np.arange(len(idx)); r=.0005+.0015*np.sin(t/110)+rng.normal(0,.009+.008*(np.sin(t/80)**8),len(t))
+    c=2200*np.exp(np.cumsum(r)); p=np.r_[c[0],c[:-1]]; o=p*np.exp(rng.normal(0,.003,len(t))); h=np.maximum(o,c)*(1+rng.uniform(.001,.012,len(t))); l=np.minimum(o,c)*(1-rng.uniform(.001,.012,len(t)))
+    return clean(pd.DataFrame(dict(open=o,high=h,low=l,close=c,volume=np.nan),index=idx))
+
+def aggregate(d,tf):
+    if tf=='D': return d.copy()
+    g=d.resample('W-FRI' if tf=='W' else 'ME')
+    z=g.agg({'open':'first','high':'max','low':'min','close':'last','volume':lambda x:x.sum(min_count=1)}).dropna(subset=['close'])
+    z.index=g['close'].apply(lambda x:x.index[-1] if len(x) else pd.NaT).dropna().values
+    return z
+
+def features(d):
+    c=d.close; r=np.log(c).diff(); p=c.shift(); atr=pd.concat([d.high-d.low,(d.high-p).abs(),(d.low-p).abs()],axis=1).max(axis=1).rolling(14).mean()
+    f=pd.DataFrame(index=d.index)
+    for n in [5,20,60,120,200]:
+        m=c.rolling(n).mean(); f[f'dist{n}']=c/m-1; f[f'slope{n}']=m/m.shift(5)-1
+    for n in [5,20,60]: f[f'ret{n}']=c/c.shift(n)-1
+    f['dd']=c/c.rolling(252).max()-1; f['vol']=r.rolling(20).std(); f['atr']=atr/c
+    span=(d.high-d.low).replace(0,np.nan)
+    f['body']=((c-d.open)/span).fillna(0).rolling(5).mean(); f['upper']=((d.high-d[['open','close']].max(axis=1))/span).fillna(0).rolling(5).mean(); f['lower']=((d[['open','close']].min(axis=1)-d.low)/span).fillna(0).rolling(5).mean()
+    f['gap']=(d.open/p-1).rolling(5).mean(); f['ribbon']=pd.concat([c.rolling(n).mean() for n in [5,20,60,120,200]],axis=1).std(axis=1)/c
+    return f.replace([np.inf,-np.inf],np.nan)
+
+def patterns(d):
+    b=(d.close-d.open).abs(); span=d.high-d.low; lower=d[['open','close']].min(axis=1)-d.low; upper=d.high-d[['open','close']].max(axis=1); trend=d.close.shift(1)/d.close.shift(6)-1
+    small=(b<=span*.35)&(b>0)&(span>0)
+    hammer=small&(lower>=2*b)&(upper<=b*.5); inv=small&(upper>=2*b)&(lower<=b*.5)
+    bull=d.close>d.open; bear=d.close<d.open
+    return pd.DataFrame({'망치형':hammer&(trend<0),'교수형':hammer&(trend>0),'역망치형':inv&(trend<0),'유성형':inv&(trend>0),'상승 장악형':bull&bear.shift(1,fill_value=False)&(d.open<=d.close.shift())&(d.close>=d.open.shift())&(trend<0),'하락 장악형':bear&bull.shift(1,fill_value=False)&(d.open>=d.close.shift())&(d.close<=d.open.shift())&(trend>0)},index=d.index)
+
+def analogs(d,horizon=20,k=30,window=20,f=None):
+    f=features(d) if f is None else f.loc[d.index]; n=len(d); last=n-1; c=d.close.to_numpy(); rr=np.diff(np.log(c),prepend=np.nan)
+    if last<300 or f.iloc[-1].isna().any(): raise ValueError('최소 301 거래일의 유효 데이터가 필요합니다.')
+    end=last-window-horizon
+    valid=f.iloc[:end+1].dropna() if end>=0 else f.iloc[:0]; ids=d.index.get_indexer(valid.index); ids=ids[ids>=window]
+    if len(ids)<5: raise ValueError('유사 구간을 검색할 데이터가 부족합니다.')
+    a=f.iloc[ids].to_numpy(); q=f.iloc[-1].to_numpy(); med=np.median(a,axis=0); scale=np.median(np.abs(a-med),axis=0)*1.4826; scale=np.where(scale>1e-10,scale,1.)
+    dist=np.mean(np.minimum(np.abs((a-q)/scale),10)**2,axis=1)
+    qpath=np.cumsum(rr[last-window+1:last+1]); qpath=qpath-qpath[0]
+    paths=np.array([np.cumsum(rr[i-window+1:i+1]) for i in ids]); paths-=paths[:,[0]]
+    dist=.75*dist+.25*np.mean(((paths-qpath)/max(np.std(paths),.005))**2,axis=1)
+    selected=[]
+    for j in np.argsort(dist):
+        i=int(ids[j])
+        if all(abs(i-z[0])>=window+horizon for z in selected): selected.append((i,float(dist[j])))
+        if len(selected)>=k: break
+    if len(selected)<3: raise ValueError('독립 유사 구간이 3개 미만입니다.')
+    candles=[]; meta=[]
+    for i,score in selected:
+        z=d.iloc[i+1:i+1+horizon][['open','high','low','close']].to_numpy()/c[i]*c[-1]; candles.append(z); meta.append({'기준일':d.index[i].date().isoformat(),'거리 (작을수록 유사)':score,'이후 수익률 (%)':(z[-1,3]/c[-1]-1)*100})
+    return np.stack(candles),pd.DataFrame(meta)
+
+def manual_path(d,horizon,daily_pct):
+    c=d.close.iloc[-1]; z=c*(1+daily_pct/100)**np.arange(1,horizon+1); o=np.r_[c,z[:-1]]; return np.column_stack([o,np.maximum(o,z),np.minimum(o,z),z])
+
+def forecast_ma(d,closes,n):
+    a=np.concatenate([d.close.to_numpy(),np.asarray(closes)]); return pd.Series(a).rolling(n).mean().to_numpy()[-len(closes):]
+
+def summary(paths,base,threshold=2):
+    r=(paths[:,-1,3]/base-1)*100; q=np.quantile(paths[:,:,3],[.1,.5,.9],axis=0); return r,q, np.array([(r>threshold).mean(),(np.abs(r)<=threshold).mean(),(r<-threshold).mean()])
+
+def replay(d,h=20,k=20,threshold=2,max_tests=30,window=20):
+    f=features(d); rows=[]; c=d.close.to_numpy(); start=max(400,len(d)-h*(max_tests+1))
+    for i in range(start,len(d)-h,h):
+        try: p,_=analogs(d.iloc[:i+1],h,k,window,f=f); r,q,probs=summary(p,c[i],threshold)
+        except ValueError: continue
+        actual=(c[i+h]/c[i]-1)*100; actual_cls=0 if actual>threshold else 2 if actual<-threshold else 1; ref=(c[h:i+1]/c[:i+1-h]-1)*100; base_probs=np.array([(ref>threshold).mean(),(np.abs(ref)<=threshold).mean(),(ref<-threshold).mean()]); one=np.eye(3)[actual_cls]
+        rows.append({'기준일':d.index[i].date().isoformat(),'실제 수익률 %':actual,'예측 중앙값 %':float(np.median(r)),'방향 적중':int(np.argmax(probs)==actual_cls),'기준모델 적중':int(np.argmax(base_probs)==actual_cls),'80% 구간 포함':int(q[0,-1]<=c[i+h]<=q[2,-1]),'Brier':float(np.sum((probs-one)**2)),'기준 Brier':float(np.sum((base_probs-one)**2)),'표본':len(p)})
+    return pd.DataFrame(rows)
