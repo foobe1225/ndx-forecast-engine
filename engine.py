@@ -13,6 +13,7 @@ def clean(frame):
     if isinstance(d.index,pd.RangeIndex): raise ValueError('Date 열이 필요합니다.')
     d.index=pd.to_datetime(d.index,errors='raise')
     if d.index.tz is not None: d.index=d.index.tz_localize(None)
+    if d.index.hasnans: raise ValueError('날짜가 비어 있습니다.')
     d.index=d.index.normalize(); d=d.sort_index()
     if d.index.has_duplicates: raise ValueError('중복 날짜가 있습니다.')
     cols=['open','high','low','close']
@@ -38,7 +39,7 @@ def aggregate(d,tf):
     z.index=g['close'].apply(lambda x:x.index[-1] if len(x) else pd.NaT).dropna().values
     return z
 
-def features(d):
+def features(d,context=None):
     c=d.close; r=np.log(c).diff(); p=c.shift(); atr=pd.concat([d.high-d.low,(d.high-p).abs(),(d.low-p).abs()],axis=1).max(axis=1).rolling(14).mean()
     f=pd.DataFrame(index=d.index)
     for n in [5,20,60,120,200]:
@@ -48,6 +49,23 @@ def features(d):
     span=(d.high-d.low).replace(0,np.nan)
     f['body']=((c-d.open)/span).fillna(0).rolling(5).mean(); f['upper']=((d.high-d[['open','close']].max(axis=1))/span).fillna(0).rolling(5).mean(); f['lower']=((d[['open','close']].min(axis=1)-d.low)/span).fillna(0).rolling(5).mean()
     f['gap']=(d.open/p-1).rolling(5).mean(); f['ribbon']=pd.concat([c.rolling(n).mean() for n in [5,20,60,120,200]],axis=1).std(axis=1)/c
+    # Only previous completed calendar period is visible on each daily row.
+    for freq,names in [('W-FRI',[5,10,20,40]),('M',[3,5,10,20])]:
+        p=d.index.to_period(freq); closes=c.groupby(p).last()
+        for n in names:
+            m=closes.rolling(n).mean()
+            f[f'{freq}_dist{n}']=c.to_numpy()/m.shift(1).reindex(p).to_numpy()-1
+            f[f'{freq}_slope{n}']=(m/m.shift(2)-1).shift(1).reindex(p).to_numpy()
+        f[f'{freq}_return']=closes.pct_change().shift(1).reindex(p).to_numpy()
+    if context is not None:
+        for name,series in context.items():
+            # One trading-day lag, no backward fill; limit carried data to 7 days.
+            x=series.sort_index().reindex(d.index,method='ffill',tolerance=pd.Timedelta(days=7)).shift(1)
+            f[f'ctx_{name}_r20']=x/x.shift(20)-1
+            f[f'ctx_{name}_dist']=x/x.rolling(60).mean()-1
+            if name in ['VXN','VIX','TNX']: f[f'ctx_{name}_level']=x
+            if name=='VXN':
+                f['ctx_VXN_peak']=x/x.rolling(20).max()-1
     return f.replace([np.inf,-np.inf],np.nan)
 
 def patterns(d):
@@ -55,11 +73,20 @@ def patterns(d):
     small=(b<=span*.35)&(b>0)&(span>0)
     hammer=small&(lower>=2*b)&(upper<=b*.5); inv=small&(upper>=2*b)&(lower<=b*.5)
     bull=d.close>d.open; bear=d.close<d.open
-    return pd.DataFrame({'망치형':hammer&(trend<0),'교수형':hammer&(trend>0),'역망치형':inv&(trend<0),'유성형':inv&(trend>0),'상승 장악형':bull&bear.shift(1,fill_value=False)&(d.open<=d.close.shift())&(d.close>=d.open.shift())&(trend<0),'하락 장악형':bear&bull.shift(1,fill_value=False)&(d.open>=d.close.shift())&(d.close<=d.open.shift())&(trend>0)},index=d.index)
+    out=pd.DataFrame({'망치형':hammer&(trend<0),'교수형':hammer&(trend>0),'역망치형':inv&(trend<0),'유성형':inv&(trend>0),'상승 장악형':bull&bear.shift(1,fill_value=False)&(d.open<=d.close.shift())&(d.close>=d.open.shift())&(trend<0),'하락 장악형':bear&bull.shift(1,fill_value=False)&(d.open>=d.close.shift())&(d.close<=d.open.shift())&(trend>0)},index=d.index)
+    avg=b.rolling(20,min_periods=10).median().shift(1)
+    long=b>=1.5*avg; mid=(d.open+d.close)/2
+    out['장대양봉']=bull&long&(b>=span*.65); out['장대음봉']=bear&long&(b>=span*.65)
+    out['상승갭']=d.low>d.high.shift(); out['하락갭']=d.high<d.low.shift()
+    out['샛별형 후보']=bear.shift(2,fill_value=False)&long.shift(2,fill_value=False)&(b.shift(1)<=b.shift(2)*.35)&bull&long&(d.close>=mid.shift(2))&(trend.shift(2)<0)
+    out['석별형 후보']=bull.shift(2,fill_value=False)&long.shift(2,fill_value=False)&(b.shift(1)<=b.shift(2)*.35)&bear&long&(d.close<=mid.shift(2))&(trend.shift(2)>0)
+    out['적삼병 후보']=bull&bull.shift(1,fill_value=False)&bull.shift(2,fill_value=False)&(d.close>d.close.shift())&(d.close.shift()>d.close.shift(2))&(b>=span*.5)&(b.shift(1)>=span.shift(1)*.5)&(b.shift(2)>=span.shift(2)*.5)&(d.open>=d.open.shift())&(d.open<=d.close.shift())&(d.open.shift()>=d.open.shift(2))&(d.open.shift()<=d.close.shift(2))
+    out['흑삼병 후보']=bear&bear.shift(1,fill_value=False)&bear.shift(2,fill_value=False)&(d.close<d.close.shift())&(d.close.shift()<d.close.shift(2))&(b>=span*.5)&(b.shift(1)>=span.shift(1)*.5)&(b.shift(2)>=span.shift(2)*.5)&(d.open<=d.open.shift())&(d.open>=d.close.shift())&(d.open.shift()<=d.open.shift(2))&(d.open.shift()>=d.close.shift(2))
+    return out.fillna(False)
 
 def analogs(d,horizon=20,k=30,window=20,f=None):
     f=features(d) if f is None else f.loc[d.index]; n=len(d); last=n-1; c=d.close.to_numpy(); rr=np.diff(np.log(c),prepend=np.nan)
-    if last<300 or f.iloc[-1].isna().any(): raise ValueError('최소 301 거래일의 유효 데이터가 필요합니다.')
+    if last<500 or f.iloc[-1].isna().any(): raise ValueError('멀티 타임프레임 또는 시장 변수의 유효 이력이 부족합니다 (최소 약 2년 일봉, 월봉 22개월 이상).')
     end=last-window-horizon
     valid=f.iloc[:end+1].dropna() if end>=0 else f.iloc[:0]; ids=d.index.get_indexer(valid.index); ids=ids[ids>=window]
     if len(ids)<5: raise ValueError('유사 구간을 검색할 데이터가 부족합니다.')
@@ -88,11 +115,33 @@ def forecast_ma(d,closes,n):
 def summary(paths,base,threshold=2):
     r=(paths[:,-1,3]/base-1)*100; q=np.quantile(paths[:,:,3],[.1,.5,.9],axis=0); return r,q, np.array([(r>threshold).mean(),(np.abs(r)<=threshold).mean(),(r<-threshold).mean()])
 
-def replay(d,h=20,k=20,threshold=2,max_tests=30,window=20):
-    f=features(d); rows=[]; c=d.close.to_numpy(); start=max(400,len(d)-h*(max_tests+1))
+def replay(d,h=20,k=20,threshold=2,max_tests=30,window=20,context=None):
+    f=features(d,context); rows=[]; c=d.close.to_numpy(); start=max(400,len(d)-h*(max_tests+1))
     for i in range(start,len(d)-h,h):
         try: p,_=analogs(d.iloc[:i+1],h,k,window,f=f); r,q,probs=summary(p,c[i],threshold)
         except ValueError: continue
         actual=(c[i+h]/c[i]-1)*100; actual_cls=0 if actual>threshold else 2 if actual<-threshold else 1; ref=(c[h:i+1]/c[:i+1-h]-1)*100; base_probs=np.array([(ref>threshold).mean(),(np.abs(ref)<=threshold).mean(),(ref<-threshold).mean()]); one=np.eye(3)[actual_cls]
         rows.append({'기준일':d.index[i].date().isoformat(),'실제 수익률 %':actual,'예측 중앙값 %':float(np.median(r)),'방향 적중':int(np.argmax(probs)==actual_cls),'기준모델 적중':int(np.argmax(base_probs)==actual_cls),'80% 구간 포함':int(q[0,-1]<=c[i+h]<=q[2,-1]),'Brier':float(np.sum((probs-one)**2)),'기준 Brier':float(np.sum((base_probs-one)**2)),'표본':len(p)})
     return pd.DataFrame(rows)
+
+def hypothesis(d,which,h=60):
+    c=d.close
+    if which=='월봉 20개월선 하향 이탈':
+        p=d.index.to_period('M'); last=c.groupby(p).last(); m=last.rolling(20).mean()
+        event=(last<m)&(last.shift()>=m.shift())
+        # Last available month's completion is unknown; exclude it.
+        periods=event.index[event & (event.index<event.index[-1])]
+        ids=[np.flatnonzero(p==q)[-1] for q in periods]
+        # Signal becomes knowable on next observed session; measure from that close.
+        ids=[i+1 for i in ids if i+1<len(d)]
+    elif which=='200일선 하향 이탈':
+        m=c.rolling(200).mean(); ids=np.flatnonzero((c<m)&(c.shift()>=m.shift()))
+    elif which=='200일선 상향 돌파':
+        m=c.rolling(200).mean(); ids=np.flatnonzero((c>m)&(c.shift()<=m.shift()))
+    else:
+        p=patterns(d); ids=np.flatnonzero(p[which])
+    out=[]; previous=-h
+    for i in ids:
+        if i+h>=len(d) or i-previous<h: continue
+        z=c.iloc[i:i+h+1]; out.append({'기준일':str(d.index[i].date()),'이후 수익률 %':(z.iloc[-1]/z.iloc[0]-1)*100,'구간 최저 수익률 %':(z.min()/z.iloc[0]-1)*100}); previous=i
+    return pd.DataFrame(out)
