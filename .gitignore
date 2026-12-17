@@ -221,3 +221,8 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Local market data and secrets
+/data/
+*.csv
+*.parquet
