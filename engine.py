@@ -145,3 +145,26 @@ def hypothesis(d,which,h=60):
         if i+h>=len(d) or i-previous<h: continue
         z=c.iloc[i:i+h+1]; out.append({'기준일':str(d.index[i].date()),'이후 수익률 %':(z.iloc[-1]/z.iloc[0]-1)*100,'구간 최저 수익률 %':(z.min()/z.iloc[0]-1)*100}); previous=i
     return pd.DataFrame(out)
+
+def ml_research(d,h=20,threshold=2,context=None):
+    """Holdout classifier: time-ordered, purged outcomes, separate from analog paths."""
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.pipeline import make_pipeline
+    from sklearn.preprocessing import StandardScaler
+    f=features(d,context); c=d.close
+    ret=(c.shift(-h)/c-1)*100
+    labels=np.select([ret>threshold,ret<-threshold],[0,2],default=1)
+    valid=f.notna().all(axis=1).to_numpy() & ret.notna().to_numpy()
+    idx=np.flatnonzero(valid)
+    if len(idx)<500 or f.iloc[-1].isna().any(): raise ValueError('ML 학습용 이력이 부족합니다.')
+    cut=idx[int(len(idx)*.8)]; train=idx[idx+h<cut]; test=idx[idx>=cut][::h]
+    if len(test)<5 or len(np.unique(labels[train]))<2: raise ValueError('검증 표본 또는 클래스 부족')
+    def fit(ids):
+        model=make_pipeline(StandardScaler(),LogisticRegression(max_iter=1000,C=.1))
+        model.fit(f.iloc[ids],labels[ids]); return model
+    def probs(model,x):
+        p=np.zeros((len(x),3)); p[:,model.classes_.astype(int)]=model.predict_proba(x); return p
+    model=fit(train); p=probs(model,f.iloc[test]); one=np.eye(3)[labels[test]]
+    ref=np.bincount(labels[train],minlength=3)/len(train)
+    final=fit(idx); current=probs(final,f.iloc[[-1]])[0]
+    return dict(current=current,accuracy=float((p.argmax(axis=1)==labels[test]).mean()),baseline_accuracy=float((ref.argmax()==labels[test]).mean()),brier=float(np.mean(np.sum((p-one)**2,axis=1))),baseline_brier=float(np.mean(np.sum((ref-one)**2,axis=1))),train=len(train),test=len(test),cut=str(d.index[cut].date()))
