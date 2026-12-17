@@ -97,7 +97,7 @@ def future_dates(last,h):
 @st.cache_data(ttl=1800,max_entries=32,show_spinner=False)
 def compute(d,h,k,w,context): return analogs(d,h,k,w,f=features(d,context))
 
-t1,t2,t3,t4,t5,t6=st.tabs(['차트 연구','미래 경로','과거 유사 구간','백테스트','시장 보조지표','가설 검증'])
+t1,t2,t3,t4,t5,t6,t7=st.tabs(['차트 연구','미래 경로','과거 유사 구간','백테스트','시장 보조지표','가설 검증','ML 연구'])
 with t1:
     tf=st.radio('타임프레임',['D','W','M'],horizontal=True,format_func=lambda x:{'D':'일봉','W':'주봉','M':'월봉'}[x]); z=aggregate(d,tf); mas=ma_periods if tf=='D' else [5,10,20,40,60] if tf=='W' else [3,5,10,20,36,60]
     st.plotly_chart(plot_chart(z,mas),use_container_width=True,config={'scrollZoom':True}); st.caption('주·월봉 마지막 봉은 진행 중일 수 있음. 패턴은 참고용이며 확인 캔들 미반영.')
@@ -133,11 +133,18 @@ with t2:
         st.dataframe(pd.DataFrame(rows),use_container_width=True,hide_index=True)
         st.subheader('레버리지 경로 연구'); capital=st.number_input('가상 원금 (원)',min_value=1000,value=10000000,step=1000000); lev=st.selectbox('일일 배수',[1,2,3,-1,-2,-3],index=1); returns=chosen[:,3]/np.r_[base,chosen[:-1,3]]-1; values=capital*np.cumprod(np.maximum(0,1+lev*returns)); st.metric('대표 경로 종료 평가금액',f'{values[-1]:,.0f}원',f'{(values[-1]/capital-1)*100:+.2f}%'); st.caption('이론 일일 추종. 비용·환율·추적오차·세금 제외. 원금 전액 손실 하한 적용.')
         export=pd.DataFrame(chosen,index=dates,columns=['Open','High','Low','Close']); export.index.name='Date'; st.download_button('대표 미래 OHLC CSV',export.to_csv().encode('utf-8-sig'),'scenario.csv')
+        import json
+        snapshot={'version':'0.3','source':label,'asof':str(d.index[-1].date()),'generated_utc':pd.Timestamp.now(tz='UTC').isoformat(),'horizon':horizon,'threshold_pct':threshold,'window':window,'k_requested':k,'sample_count':len(paths),'market_variables':list(context),'sample_frequency':probs.tolist(),'terminal_quantiles':q[:,-1].tolist(),'mode':mode,'path':chosen.tolist(),'historical_cases':meta.to_dict('records')}
+        st.download_button('예측 원본 JSON 저장',json.dumps(snapshot,ensure_ascii=False,indent=2),'prediction_'+str(d.index[-1].date())+'.json',mime='application/json')
 with t3:
     if not ok: st.warning(err)
     else:
         st.caption('비교 변수: MA 괴리·기울기, 수익률, 낙폭, 변동성, ATR, 꼬리, 갭, Ribbon 폭, 최근 가격 경로. 주봉·월봉 완결 기준 및 선택된 시장 변수 반영. 유동성·기업실적은 아직 예측에 미반영.')
         st.dataframe(meta,use_container_width=True,hide_index=True); fig=go.Figure()
+        current=d.close.tail(window).to_numpy(); before=go.Figure(go.Scatter(x=np.arange(-window+1,1),y=(current/current[-1]-1)*100,name='현재 비교 구간',line=dict(width=3,color='#f8fafc')))
+        for day in meta['기준일'].head(8):
+            z=d.loc[:pd.Timestamp(day)].close.tail(window).to_numpy(); before.add_trace(go.Scatter(x=np.arange(-len(z)+1,1),y=(z/z[-1]-1)*100,name=day,opacity=.65))
+        before.update_layout(template='plotly_dark',height=380,xaxis_title='기준일 이전 거래일',yaxis_title='기준 종가 대비 %'); st.plotly_chart(before,use_container_width=True)
         for j,p in enumerate(paths[:15]): fig.add_trace(go.Scatter(x=np.arange(horizon+1),y=np.r_[0,(p[:,3]/base-1)*100],mode='lines',name=meta.iloc[j]['기준일'],opacity=.6))
         fig.update_layout(template='plotly_dark',height=400,xaxis_title='거래일',yaxis_title='누적 수익률 %'); st.plotly_chart(fig,use_container_width=True)
 with t4:
@@ -208,3 +215,15 @@ with t6:
         if len(result)<20: st.warning('표본이 20개 미만입니다. 장기 패턴 결론을 일반화하지 마세요.')
         st.dataframe(result,hide_index=True,use_container_width=True)
         st.download_button('가설 결과 CSV',result.to_csv(index=False).encode('utf-8-sig'),'hypothesis.csv')
+
+with t7:
+    st.subheader('머신러닝 비교 연구 · 로지스틱 회귀')
+    st.caption('시간순 80% 학습 / 20% 검증, 경계에서 미래 결과가 겹치는 학습 표본 제거, 검증 기간 비중첩. 마지막 예측용 모델은 현재까지 결과가 확정된 표본으로 재학습. 보정되지 않은 모델 출력이며 역사적 경로 모델과 별개입니다.')
+    if st.button('ML 학습 및 검증 실행'):
+        try:
+            with st.spinner('모델 학습 중'): result=ml_research(d,horizon,threshold,context)
+            a,b,c=st.columns(3); a.metric('ML 상승 출력',f'{result["current"][0]:.1%}'); b.metric('ML 횡보 출력',f'{result["current"][1]:.1%}'); c.metric('ML 하락 출력',f'{result["current"][2]:.1%}')
+            a,b=st.columns(2); a.metric('홀드아웃 분류 적중률',f'{result["accuracy"]:.1%}'); b.metric('단순 빈도 기준 모델',f'{result["baseline_accuracy"]:.1%}')
+            st.write(f'Brier: ML {result["brier"]:.3f} / 기준 {result["baseline_brier"]:.3f} · 학습 {result["train"]} / 검증 {result["test"]} · 검증 시작 {result["cut"]}')
+            if result['test']<20: st.warning('검증 표본이 20개 미만입니다.')
+        except Exception as e: st.warning('ML 실행 불가: '+str(e))
