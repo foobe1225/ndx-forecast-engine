@@ -148,7 +148,7 @@ with t4:
         else:
             a,b,c=st.columns(3); a.metric('유사 모델 적중',f'{bt["방향 적중"].mean():.1%}'); b.metric('기준 모델 적중',f'{bt["기준모델 적중"].mean():.1%}'); c.metric('80% 구간 포함률',f'{bt["80% 구간 포함"].mean():.1%}'); st.write(f'Brier (낮을수록 좋음): 모델 {bt.Brier.mean():.3f} / 기준 {bt["기준 Brier"].mean():.3f} · 평가 {len(bt)}회'); st.dataframe(bt,use_container_width=True,hide_index=True); st.download_button('검증 CSV',bt.to_csv(index=False).encode('utf-8-sig'),'backtest.csv')
 with t5:
-    st.caption('별도 조회 모듈. 현재 예측 모델에는 투입하지 않음. 선택한 기준일 이후 데이터 제외.')
+    st.caption('시장 변수 체크박스를 선택하면 지원되는 가격 기반 변수만 예측에 투입. 아래 FRED 자료는 현재 공개된 관측값이며 과거 시점 빈티지가 아니므로 예측에 미투입.')
     if st.button('보조 시장 데이터 조회 (인터넷 필요)'):
         rows=[]
         for name,sym in [('VXN','^VXN'),('VIX','^VIX'),('SOX','^SOX'),('QQQ','QQQ'),('미국 10년물 금리','^TNX'),('달러지수','DX-Y.NYB'),('구리 선물','HG=F')]:
@@ -156,6 +156,44 @@ with t5:
                 x=fetch(sym).loc[:d.index[-1]]; c=x.close; rows.append({'지표':name,'기준일':str(x.index[-1].date()),'값':c.iloc[-1],'20일 변화 %':(c.iloc[-1]/c.iloc[-21]-1)*100})
             except Exception as e: rows.append({'지표':name,'오류':str(e)})
         st.dataframe(pd.DataFrame(rows),use_container_width=True,hide_index=True)
+    if st.button('VXN 교차 검증 (Yahoo / CBOE / FRED)'):
+        import requests, io
+        try:
+            y=fetch('^VXN').loc[:d.index[-1]]
+            response=requests.get('https://cdn.cboe.com/api/global/us_indices/daily_prices/VXN_History.csv',timeout=12); response.raise_for_status()
+            official=clean(pd.read_csv(io.StringIO(response.text)))
+            joint=y[['open','high','low','close']].join(official[['open','high','low','close']],lsuffix='_Yahoo',rsuffix='_CBOE',how='inner')
+            if joint.empty: raise ValueError('공통 거래일 없음')
+            joint=joint.loc[:d.index[-1]].tail(5)
+            for col in ['open','high','low','close']: joint[col+'_일치']=np.isclose(joint[col+'_Yahoo'],joint[col+'_CBOE'],atol=.01,rtol=0)
+            st.dataframe(joint,use_container_width=True)
+            st.caption(f'Yahoo 마지막 거래일 {y.index[-1].date()} / CBOE 마지막 거래일 {official.index[-1].date()} · 날짜 또는 값 불일치 시 확정 금지')
+            try:
+                r=requests.get('https://fred.stlouisfed.org/graph/fredgraph.csv',params={'id':'VXNCLS'},timeout=12); r.raise_for_status()
+                fred=pd.read_csv(io.StringIO(r.text),index_col=0,parse_dates=True)['VXNCLS'].dropna()
+                compared=joint.join(fred.rename('FRED 종가'),how='left')
+                compared['FRED-CBOE 종가 일치']=np.isclose(compared['FRED 종가'],compared['close_CBOE'],atol=.01,rtol=0)
+                st.dataframe(compared[['close_Yahoo','close_CBOE','FRED 종가','FRED-CBOE 종가 일치']],use_container_width=True)
+            except Exception as e: st.warning('FRED 교차 검증 실패: '+str(e))
+            v=official.loc[:d.index[-1]].tail(60)
+            peak=v.high.max(); peak_day=v.high.idxmax(); close=v.close.iloc[-1]
+            st.write(f'CBOE 최근 60거래일 장중 최고 {peak:.2f} ({peak_day.date()}) · 최근 종가 {close:.2f} · 정점 대비 {(close/peak-1)*100:+.2f}%')
+            st.caption('45·50 돌파와 -15%/-20% 완화 연구 참고. 최근 60일 고점 기준이며 개별 공포 사이클 확정 및 알림은 미구현.')
+        except Exception as e: st.warning('VXN 공식 OHLC 검증 불가: '+str(e))
+    if st.button('FRED 금리·유동성·경기 데이터 조회'):
+        import requests,io
+        from concurrent.futures import ThreadPoolExecutor
+        series=[('M2','M2SL'),('연준 총자산','WALCL'),('TGA','WTREGEN'),('ON RRP','RRPONTSYD'),('은행 준비금','WRESBAL'),('기준금리','FEDFUNDS'),('2년물','DGS2'),('10년물','DGS10'),('10년-2년 금리차','T10Y2Y'),('HY 신용스프레드','BAMLH0A0HYM2'),('금융여건 NFCI','NFCI'),('CPI','CPIAUCSL'),('실업률','UNRATE'),('비농업 고용','PAYEMS'),('PCE 물가','PCEPI'),('실질 GDP','GDPC1')]
+        def get_fred(item):
+            name,code=item
+            try:
+                response=requests.get('https://fred.stlouisfed.org/graph/fredgraph.csv',params={'id':code},timeout=12); response.raise_for_status()
+                z=pd.read_csv(io.StringIO(response.text),index_col=0,parse_dates=True); a=pd.to_numeric(z[code],errors='coerce').dropna()
+                return {'지표':name,'FRED ID':code,'관측일':str(a.index[-1].date()),'최신값 (원 단위)':a.iloc[-1],'직전값':a.iloc[-2]}
+            except Exception as e: return {'지표':name,'FRED ID':code,'오류':str(e)}
+        with ThreadPoolExecutor(max_workers=4) as pool: rows=list(pool.map(get_fred,series))
+        st.dataframe(pd.DataFrame(rows),hide_index=True,use_container_width=True)
+        st.caption('각 FRED 시계열의 고유 단위 사용. 관측일과 발표일이 다르며 최신 수정값일 수 있습니다. 과거 예측에는 사용하지 않습니다.')
     st.markdown('경제 데이터 후속 연동: [FRED](https://fred.stlouisfed.org/) / [ALFRED](https://alfred.stlouisfed.org/) · VXN 공식 교차 검증 후속 구현.')
 
 with t6:
