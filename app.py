@@ -7,9 +7,9 @@ from market import render_live, COLORS
 
 st.set_page_config(page_title='NDX Forecast Engine',layout='wide',page_icon='📈')
 st.markdown('''<style>.block-container{padding-top:2rem;max-width:1600px} [data-testid="stMetric"]{border:1px solid #283344;border-radius:12px;padding:14px} </style>''',unsafe_allow_html=True)
-st.title('NDX / Forecast Engine'); st.caption('PERSONAL RESEARCH TERMINAL · v0.3 WEB')
-page=st.sidebar.radio('워크스페이스',['시장 모니터 (분봉·자동 갱신)','예측 연구 (완결 일봉)'],index=0)
-if page.startswith('시장'):
+st.title('NDX / Forecast Engine'); st.caption('PERSONAL RESEARCH TERMINAL · v0.4 WEB')
+page=st.sidebar.radio('워크스페이스',['시장 모니터 (분봉·자동 갱신)','시장 국면 · 지지선 연구','예측 연구 (완결 일봉)'],index=0)
+if page.startswith('시장 모니터'):
     render_live()
     st.stop()
 
@@ -41,15 +41,22 @@ with st.sidebar:
     else: d=sample(); label='가상 데모 (실제 시장 아님)'
     st.caption('미국 당일 거래봉 제외 · 실시간 아님 · 사용자 CSV는 앱에서 파일로 저장하지 않음')
     if len(d)<501: st.error('멀티 타임프레임 연구에는 최소 약 2년 일봉이 필요합니다. 시장 모니터는 별도 이용 가능합니다.'); st.stop()
+    latest_date=d.index[-1].date()
     asof=st.date_input('분석 기준일 (리플레이)',value=d.index[-1].date(),min_value=d.index[500].date(),max_value=d.index[-1].date())
     d=d.loc[:pd.Timestamp(asof)]
-    horizon=st.select_slider('예측 거래일',options=[5,10,20,40,60,120],value=20)
-    k=st.slider('최대 유사 구간 수',5,50,25); window=st.selectbox('비교 구간 (거래일)',[10,20,40,60],index=1)
-    threshold=st.slider('횡보 기준 ± %',.5,10.,2.,.5)
-    ma_periods=st.multiselect('일봉 MA Ribbon',MA,default=[5,20,60,120,200])
-    lookback=st.selectbox('표시 봉 수',[60,120,250,500],index=1)
-    use_context=st.checkbox('시장 변수 예측에 반영 (VXN·SOX·금리·QQQ 등)',value=False,disabled=source!='실제 NDX')
+    if page.startswith('예측'):
+        horizon=st.select_slider('예측 거래일',options=[5,10,20,40,60,120],value=20)
+        k=st.slider('최대 유사 구간 수',5,50,25); window=st.selectbox('비교 구간 (거래일)',[10,20,40,60],index=1)
+        threshold=st.slider('횡보 기준 ± %',.5,10.,2.,.5)
+        ma_periods=st.multiselect('일봉 MA Ribbon',MA,default=[5,20,60,120,200])
+        lookback=st.selectbox('표시 봉 수',[60,120,250,500],index=1)
+        use_context=st.checkbox('시장 변수 예측에 반영 (VXN·SOX·금리·QQQ 등)',value=False,disabled=source!='실제 NDX')
     st.divider(); st.caption('연구용 도구. 예측값은 검증되지 않은 조건부 표본 통계이며 매매 추천이 아닙니다.')
+
+if page=='시장 국면 · 지지선 연구':
+    from regime_ui import render_regime
+    render_regime(d,label,source,fetch,asof==latest_date)
+    st.stop()
 
 if source=='가상 데모': st.warning('가상 데이터 모드 — 실제 NDX 수치가 아닙니다. 왼쪽에서 실제 일봉을 다운로드하거나 CSV를 가져오세요.')
 else: st.info(label+' · 마지막 봉 '+str(d.index[-1].date())+' · 실시간 아님')
@@ -99,7 +106,7 @@ def compute(d,h,k,w,context): return analogs(d,h,k,w,f=features(d,context))
 
 t1,t2,t3,t4,t5,t6,t7=st.tabs(['차트 연구','미래 경로','과거 유사 구간','백테스트','시장 보조지표','가설 검증','ML 연구'])
 with t1:
-    tf=st.radio('타임프레임',['D','W','M'],horizontal=True,format_func=lambda x:{'D':'일봉','W':'주봉','M':'월봉'}[x]); z=aggregate(d,tf); mas=ma_periods if tf=='D' else [5,10,20,40,60] if tf=='W' else [3,5,10,20,36,60]
+    tf=st.radio('타임프레임',['D','W','M'],horizontal=True,format_func=lambda x:{'D':'일봉','W':'주봉','M':'월봉'}[x]); z=aggregate(d,tf); mas=ma_periods if tf=='D' else [5,10,20,50,100,200] if tf=='W' else [3,5,10,20,36,60]
     st.plotly_chart(plot_chart(z,mas),use_container_width=True,config={'scrollZoom':True}); st.caption('주·월봉 마지막 봉은 진행 중일 수 있음. 패턴은 참고용이며 확인 캔들 미반영.')
     pat=patterns(z); events=pat.tail(20).apply(lambda row:', '.join(row.index[row]),axis=1); st.dataframe(events[events!=''].rename('탐지 패턴').to_frame(),use_container_width=True)
     st.download_button('현재 기준 OHLC CSV',d.to_csv().encode('utf-8-sig'),'ndx_asof.csv')
@@ -134,7 +141,7 @@ with t2:
         st.subheader('레버리지 경로 연구'); capital=st.number_input('가상 원금 (원)',min_value=1000,value=10000000,step=1000000); lev=st.selectbox('일일 배수',[1,2,3,-1,-2,-3],index=1); returns=chosen[:,3]/np.r_[base,chosen[:-1,3]]-1; values=capital*np.cumprod(np.maximum(0,1+lev*returns)); st.metric('대표 경로 종료 평가금액',f'{values[-1]:,.0f}원',f'{(values[-1]/capital-1)*100:+.2f}%'); st.caption('이론 일일 추종. 비용·환율·추적오차·세금 제외. 원금 전액 손실 하한 적용.')
         export=pd.DataFrame(chosen,index=dates,columns=['Open','High','Low','Close']); export.index.name='Date'; st.download_button('대표 미래 OHLC CSV',export.to_csv().encode('utf-8-sig'),'scenario.csv')
         import json
-        snapshot={'version':'0.3','source':label,'asof':str(d.index[-1].date()),'generated_utc':pd.Timestamp.now(tz='UTC').isoformat(),'horizon':horizon,'threshold_pct':threshold,'window':window,'k_requested':k,'sample_count':len(paths),'market_variables':list(context),'sample_frequency':probs.tolist(),'terminal_quantiles':q[:,-1].tolist(),'mode':mode,'path':chosen.tolist(),'historical_cases':meta.to_dict('records')}
+        snapshot={'version':'0.4','source':label,'asof':str(d.index[-1].date()),'generated_utc':pd.Timestamp.now(tz='UTC').isoformat(),'horizon':horizon,'threshold_pct':threshold,'window':window,'k_requested':k,'sample_count':len(paths),'market_variables':list(context),'sample_frequency':probs.tolist(),'terminal_quantiles':q[:,-1].tolist(),'mode':mode,'path':chosen.tolist(),'historical_cases':meta.to_dict('records')}
         st.download_button('예측 원본 JSON 저장',json.dumps(snapshot,ensure_ascii=False,indent=2),'prediction_'+str(d.index[-1].date())+'.json',mime='application/json')
 with t3:
     if not ok: st.warning(err)
