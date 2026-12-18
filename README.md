@@ -1,4 +1,4 @@
-# NDX Forecast Engine v0.3 Web
+# NDX Forecast Engine v0.4 Web
 
 개인 연구용 금융 분석 터미널. Public repository / no API keys or personal trading records.
 
@@ -9,8 +9,10 @@
 - VXN OHLC cross-check Yahoo/CBOE and FRED close. External endpoint availability is not guaranteed.
 - Prediction JSON, OHLC and backtest CSV exports. No persistent user data or trading integration.
 
+- Market regime & support research: completed weekly 20/50/100/200 SMA, transparent price-only regime classification, historical tests from above against prior-week known SMA, non-overlapping outcome windows, baseline and Wilson interval, CSV export. Latest-only FRED spreads/rates and Yahoo AI/semiconductor price monitoring are separate; individual corporate CDS and private-company financials are not connected.
+
 ## Deploy
 Streamlit Community Cloud: repository foobe1225/ndx-forecast-engine, main branch, app.py. Python 3.12 recommended.
 Local: pip install -r requirements.txt; streamlit run app.py.
-Tests: python -m unittest -v test_engine.
+Tests: python -m unittest -v test_engine test_regime.
 Historical sample frequencies and uncalibrated classifier outputs are exploratory, not guaranteed probabilities. No exchange-grade streaming feed, tick history, persistent database, or auto trading. NDX volume is not directly traded; use QQQ/NQ separately. Free data may be delayed or unavailable. Data providers' usage terms and licensing apply; do not redistribute without permission.
